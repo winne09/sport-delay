@@ -163,7 +163,7 @@
 
 <script>
 (() => {
-  const VERSION = 'v2.1';
+  const VERSION = 'v2.2';
   const $ = id => document.getElementById(id);
   const video = $('cam'), out = $('out'), octx = out.getContext('2d');
   const cap = document.createElement('canvas'), cctx = cap.getContext('2d');
@@ -184,10 +184,15 @@
 
   const state = { delay: 10, facing: 'environment', mirror: false, quality: 'standard', speed: 0.5, loop: true, pip: false };
   try { Object.assign(state, JSON.parse(localStorage.getItem('sportdelay') || '{}'), { pip: false }); } catch (e) {}
+  // Unbrauchbare gespeicherte Werte abfangen
+  state.delay = Math.max(MIN_DELAY, Math.min(MAX_DELAY, Math.round(+state.delay) || 10));
+  if (!QUAL[state.quality]) state.quality = 'standard';
+  if (!SPEEDS.some(s => s[0] === state.speed)) state.speed = 0.5;
   const save = () => { try { localStorage.setItem('sportdelay', JSON.stringify({
     delay: state.delay, facing: state.facing, mirror: state.mirror, quality: state.quality, speed: state.speed, loop: state.loop })); } catch (e) {} };
 
   let stream = null, running = false, capTimer = null, pending = 0;
+  let camGen = 0, bufGen = 0;           // machen überholte Kamerastarts und Bilder ungültig
   let buffer = [], bytes = 0, shownT = -1;
   let decoding = false, want = null;
   let mode = 'live';                    // 'live' | 'pause'
@@ -196,22 +201,34 @@
   let wakeLock = null, hideTimer = null, controlsVisible = true;
 
   // ---------- Kamera ----------
+  // Liefert false, wenn der Start inzwischen überholt ist (Stopp, App verlassen, erneuter Wechsel)
   async function startCamera() {
     stopCamera();
+    const gen = camGen;
     const q = QUAL[state.quality];
     if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('insecure');
-    stream = await navigator.mediaDevices.getUserMedia({
+    let s;
+    try { s = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: { facingMode: { ideal: state.facing }, width: { ideal: q.camW }, height: { ideal: q.camH }, frameRate: { ideal: 30 } }
-    });
-    video.srcObject = stream;
+    }); } catch (e) { if (gen !== camGen) return false; throw e; }
+    if (gen !== camGen) { s.getTracks().forEach(t => t.stop()); return false; }
+    stream = s;
+    s.getVideoTracks().forEach(t => t.addEventListener('ended', () => {
+      if (stream === s) fail({ name: 'CameraLost' });
+    }));
+    video.srcObject = s;
     try { await video.play(); } catch (e) {}
+    if (gen !== camGen) return false;
     if (!video.videoWidth) await new Promise(r => video.addEventListener('loadedmetadata', r, { once: true }));
+    if (gen !== camGen) return false;
     clearBuffer();
     capTimer = setInterval(captureFrame, 1000 / q.fps);
     requestWakeLock();
+    return true;
   }
   function stopCamera() {
+    camGen++;
     clearInterval(capTimer); capTimer = null;
     if (stream) stream.getTracks().forEach(t => t.stop());
     stream = null; video.srcObject = null;
@@ -227,11 +244,11 @@
     const w = Math.round(vw * s), h = Math.round(vh * s);
     if (cap.width !== w || cap.height !== h) { cap.width = w; cap.height = h; }
     cctx.drawImage(video, 0, 0, w, h);
-    const t = performance.now();
+    const t = performance.now(), gen = bufGen;
     pending++;
     cap.toBlob(b => {
       pending--;
-      if (!b || !stream) return;
+      if (!b || !stream || gen !== bufGen) return;
       buffer.push({ t, b });
       bytes += b.size;
       trim();
@@ -240,15 +257,23 @@
   function trim() {
     const keepFrom = performance.now() - state.delay * 1000 - REPLAY_KEEP;
     while (buffer.length > 1 && buffer[1].t < keepFrom) { bytes -= buffer[0].b.size; buffer.shift(); }
-    while (bytes > MAX_BYTES && buffer.length > 1) { bytes -= buffer[0].b.size; buffer.shift(); }
+    while (bytes > MAX_BYTES && buffer.length > 2) {
+      if (buffer[1].t < performance.now() - state.delay * 1000 - 1000) { bytes -= buffer[0].b.size; buffer.shift(); }
+      else {                               // Verzögerung selbst nicht kürzen, lieber jedes zweite Bild weglassen
+        buffer = buffer.filter((f, i) => i % 2 === 0);
+        bytes = buffer.reduce((a, f) => a + f.b.size, 0);
+      }
+    }
   }
   function clearBuffer() {
+    bufGen++;
     buffer = []; bytes = 0; shownT = -1; want = null;
     octx.clearRect(0, 0, out.width, out.height);
   }
 
   // ---------- Anzeige ----------
   async function decodeAndDraw(f) {
+    const gen = bufGen;
     try {
       let img;
       if (window.createImageBitmap) img = await createImageBitmap(f.b);
@@ -258,6 +283,7 @@
         i.onerror = e => { URL.revokeObjectURL(u); rej(e); };
         i.src = u;
       });
+      if (gen !== bufGen) { if (img.close) img.close(); return; } // Puffer wurde inzwischen geleert
       if (out.width !== img.width || out.height !== img.height) { out.width = img.width; out.height = img.height; }
       octx.drawImage(img, 0, 0);
       if (img.close) img.close();
@@ -314,7 +340,9 @@
 
   // ---------- Analyse: Pause, Zurückspulen, Slow-Mo ----------
   function enterPause() {
-    if (!running || shownT < 0 || !buffer.length) return false;
+    if (!running) return false;
+    if (shownT < 0 || !buffer.length) { hint('Noch kein Bild da – kurz warten, bis die Wiedergabe startet.', 3000); return false; }
+    clearTimeout(hideTimer);                 // Menü bleibt beim Analysieren stehen
     mode = 'pause';
     snapshot = buffer.slice();               // eingefrorene Kopie der letzten Sekunden
     pausedAt = shownT;
@@ -448,6 +476,7 @@
   };
   $('quality').onchange = async () => {
     state.quality = $('quality').value; save();
+    $('quality').blur();                     // sonst reagieren Tastatur/Fernbedienung nicht mehr
     try { await startCamera(); } catch (e) { fail(e); }
   };
   $('fs').onclick = () => {
@@ -463,8 +492,11 @@
   };
   let hintUntil = 0;
   function fsHint() {
-    hintUntil = Date.now() + 8000;
-    $('info').textContent = 'Vollbild wird hier nicht unterstützt – Tipp: Seite über „Teilen → Zum Home-Bildschirm“ als App ablegen.';
+    hint('Vollbild wird hier nicht unterstützt – Tipp: Seite über „Teilen → Zum Home-Bildschirm“ als App ablegen.', 8000);
+  }
+  function hint(text, ms) {
+    hintUntil = Date.now() + ms;
+    $('info').textContent = text;
   }
 
   // Tippen aufs Bild: Menü ein/aus
@@ -482,6 +514,7 @@
   document.addEventListener('keydown', e => {
     if (!running || e.target.tagName === 'SELECT') return;
     const k = e.key;
+    if (e.repeat && !/^(Arrow|Page)/.test(k)) return; // gehaltene Taste nicht mehrfach auslösen
     if (k === ' ' || k === 'Enter') { e.preventDefault(); mode === 'live' ? enterPause() : exitPause(); }
     else if (k === 's' || k === 'S') quickSlowMo();
     else if ((k === 'p' || k === 'P') && mode === 'pause') togglePlay();
@@ -509,7 +542,7 @@
 
   // App verlassen -> Kamera aus, Puffer gelöscht
   document.addEventListener('visibilitychange', async () => {
-    if (!running) return;
+    if (!running) { if (document.hidden) stopCamera(); return; } // auch einen laufenden Start abbrechen
     if (document.hidden) { if (mode === 'pause') exitPause(); stopCamera(); clearBuffer(); }
     else { try { await startCamera(); } catch (e) { fail(e); } }
   });
@@ -520,6 +553,7 @@
     if (e && e.message === 'insecure') msg = 'Die Seite muss über eine sichere Adresse (https://) geöffnet werden, sonst gibt der Browser die Kamera nicht frei.';
     else if (e && e.name === 'NotAllowedError') msg = 'Der Kamerazugriff wurde verweigert. Bitte in den Browser-Einstellungen für diese Seite erlauben und erneut starten.';
     else if (e && e.name === 'NotFoundError') msg = 'Es wurde keine Kamera gefunden.';
+    else if (e && e.name === 'CameraLost') msg = 'Die Verbindung zur Kamera ist abgebrochen. Bitte neu starten.';
     else if (e && e.name === 'NotReadableError') msg = 'Die Kamera wird gerade von einer anderen App benutzt.';
     $('err').textContent = msg;
   }
@@ -527,7 +561,7 @@
   $('goBtn').onclick = async () => {
     $('err').textContent = '';
     try {
-      await startCamera();
+      if (!await startCamera()) return;
       running = true;
       $('start').style.display = 'none';
       updateUI();
