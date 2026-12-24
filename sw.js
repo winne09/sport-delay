@@ -2,7 +2,7 @@
 // Legt nur die App-Dateien auf dem Gerät ab. Es werden keine Kamerabilder
 // gespeichert und keine Daten übertragen.
 // Bei jeder Änderung an der App: CACHE-Version erhöhen.
-const CACHE = 'sport-delay-v2.1';
+const CACHE = 'sport-delay-v2.2';
 const FILES = [
   './',
   './index.html',
@@ -13,7 +13,7 @@ const FILES = [
 ];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {
