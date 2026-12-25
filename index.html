@@ -51,6 +51,7 @@
   body.mode-live .pauseOnly, body.mode-pause .liveOnly { display:none !important; }
   button, select { font:inherit; font-size:17px; color:var(--fg); background:#2a2a2e; border:1px solid #3f3f46;
     border-radius:12px; min-height:48px; padding:0 16px; cursor:pointer; }
+  select { -webkit-appearance:none; appearance:none; background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 4l4 4 4-4' fill='none' stroke='%23999' stroke-width='2'/%3E%3C/svg%3E"); background-repeat:no-repeat; background-position:right 12px center; background-size:14px; padding-right:38px; }
   button:active { background:#3f3f46; }
   button.on { background:var(--acc); color:#111; border-color:var(--acc); font-weight:700; }
   button.blue { background:var(--blue); color:#111; border-color:var(--blue); font-weight:700; }
@@ -163,7 +164,7 @@
 
 <script>
 (() => {
-  const VERSION = 'v2.2';
+  const VERSION = 'v2.3';
   const $ = id => document.getElementById(id);
   const video = $('cam'), out = $('out'), octx = out.getContext('2d');
   const cap = document.createElement('canvas'), cctx = cap.getContext('2d');
@@ -236,7 +237,10 @@
 
   // ---------- Aufnahme in Ringpuffer (nur Arbeitsspeicher) ----------
   function captureFrame() {
-    if (!stream || video.readyState < 2) return;
+    if (!stream) return;
+    // iOS hält das Video nach Unterbrechungen (z. B. Anruf) manchmal an -> weiterlaufen lassen
+    if (video.paused) { video.play().catch(() => {}); return; }
+    if (video.readyState < 2) return;
     const vw = video.videoWidth, vh = video.videoHeight;
     if (!vw || !vh || pending > 2) return; // Encoder ausgelastet -> Bild auslassen
     const q = QUAL[state.quality];
@@ -490,6 +494,8 @@
       }
     } catch (e) { fsHint(); }
   };
+  // iPhone kann kein Vollbild; vom Home-Bildschirm gestartet hilft auch der Tipp nicht mehr
+  if (navigator.standalone && !document.documentElement.requestFullscreen && !document.documentElement.webkitRequestFullscreen) $('fs').style.display = 'none';
   let hintUntil = 0;
   function fsHint() {
     hint('Vollbild wird hier nicht unterstützt – Tipp: Seite über „Teilen → Zum Home-Bildschirm“ als App ablegen.', 8000);
@@ -524,11 +530,20 @@
   });
 
   // Bildschirm wach halten
+  // Safari erlaubt das nur direkt nach einem Tippen, deshalb schon vor der Kamera-Abfrage anfordern
+  let lockWanted = false, lockPending = false;
   async function requestWakeLock() {
-    try { if ('wakeLock' in navigator && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen');
-      wakeLock.addEventListener('release', () => { wakeLock = null; }); } } catch (e) {}
+    lockWanted = true;
+    if (!('wakeLock' in navigator) || wakeLock || lockPending) return;
+    lockPending = true;
+    try {
+      const l = await navigator.wakeLock.request('screen');
+      if (!lockWanted) l.release();        // inzwischen gestoppt
+      else { wakeLock = l; l.addEventListener('release', () => { if (wakeLock === l) wakeLock = null; }); }
+    } catch (e) {}
+    lockPending = false;
   }
-  function releaseWakeLock() { try { if (wakeLock) wakeLock.release(); } catch (e) {} wakeLock = null; }
+  function releaseWakeLock() { lockWanted = false; try { if (wakeLock) wakeLock.release(); } catch (e) {} wakeLock = null; }
 
   // Stopp: Kamera aus, alles gelöscht, zurück zum Start
   function stopAll() {
@@ -560,6 +575,7 @@
 
   $('goBtn').onclick = async () => {
     $('err').textContent = '';
+    requestWakeLock();
     try {
       if (!await startCamera()) return;
       running = true;

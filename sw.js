@@ -2,7 +2,7 @@
 // Legt nur die App-Dateien auf dem Gerät ab. Es werden keine Kamerabilder
 // gespeichert und keine Daten übertragen.
 // Bei jeder Änderung an der App: CACHE-Version erhöhen.
-const CACHE = 'sport-delay-v2.2';
+const CACHE = 'sport-delay-v2.3';
 const FILES = [
   './',
   './index.html',
